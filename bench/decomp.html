@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>decomp</title>
+<style>
+  html,body{margin:0;background:#14161a;color:#ccd;font:12px/1.5 Menlo,monospace}
+  #tree{position:absolute;left:0;top:0;width:420px;height:480px}
+  #out{position:absolute;left:460px;top:0;width:700px;white-space:pre-wrap}
+</style>
+<link rel="stylesheet" href="../media/style.css" />
+</head>
+<body>
+<div id="tree"></div>
+<pre id="out"></pre>
+<script src="../media/model.js"></script>
+<script src="../media/tree.js"></script>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var L = [];
+  function log(s) { L.push(s); out.textContent = 'BS' + L.join('\n') + 'BE'; }
+
+  var inner = JSON.stringify({ traceId: 'c1f2b3a4', hops: ['gw', 'order'] });
+  var rows = [];
+  var size = 0, i = 0;
+  while (size < 1048576) {
+    rows.push({ id: 'ORD-' + i, amount: 100 + i, active: i % 3 === 0, tags: ['a', 'b', 'c'],
+      buyer: { uid: 'u' + i, level: i % 5 }, payload: JSON.stringify({ orderId: i }), meta: inner });
+    size += 200; i++;
+  }
+  var doc = JSON.stringify({ schema: 'v2', rows: rows });
+  var p = JsonLensModel.parseSource(doc, {});
+
+  var tree = new JsonLensTree(document.getElementById('tree'), {});
+  tree.setRoot(p.root, {});
+  tree.expandAll(40000);
+  tree._dirty = true;
+
+  function t(name, fn) {
+    var t0 = performance.now();
+    fn();
+    log(name + ' :: ' + (performance.now() - t0).toFixed(1) + ' ms');
+  }
+
+  t('_flatten ' + 0, function () { tree.rows = tree._flatten(); });
+  log('rows=' + tree.rows.length);
+  t('flatten again', function () { tree.rows = tree._flatten(); });
+
+  var rowsN = tree.rows.length;
+  t('set spacer height', function () { tree.spacer.style.height = rowsN * 24 + 'px'; });
+  t('force layout (gBCR)', function () { tree.spacer.getBoundingClientRect(); });
+
+  var html = '';
+  for (var k = 0; k < 34; k++) html += tree._rowHtml(tree.rows[k], k);
+  t('build 34 rows html', function () {});
+  t('innerHTML 34 rows', function () { tree.layer.innerHTML = html; });
+  t('force layout after html', function () { tree.layer.getBoundingClientRect(); });
+
+  t('full _paint (_dirty)', function () { tree._dirty = true; tree._paint(); });
+
+  // 对比：spacer 高度固定为视口高度时
+  t('set spacer height = 480', function () { tree.spacer.style.height = '480px'; });
+  t('force layout small spacer', function () { tree.spacer.getBoundingClientRect(); });
+  t('_paint with small spacer', function () { tree._dirty = true; tree._paint(); });
+
+  out.textContent = 'BS' + L.join('\n') + 'BE';
+  document.title = 'DONE';
+})();
+</script>
+</body>
+</html>

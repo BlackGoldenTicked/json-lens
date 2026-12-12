@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>JSON Lens bench</title>
+<link rel="stylesheet" href="../media/style.css" />
+<style>
+  html,body{margin:0;background:#14161a;color:#ccd;font:12px/1.5 ui-monospace,Menlo,monospace}
+  #tree{position:absolute;left:0;top:0;width:420px;height:480px;overflow:auto}
+  #graph{position:absolute;left:440px;top:0;width:420px;height:400px}
+  #out{position:absolute;left:880px;top:0;width:600px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div id="tree"></div>
+<div id="graph"></div>
+<pre id="out"></pre>
+<div id="app"></div>
+
+<script src="../media/model.js"></script>
+<script src="../media/tree.js"></script>
+<script src="../media/graph.js"></script>
+<script src="../media/main.js"></script>
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var lines = [];
+  function flush() {
+    out.textContent = 'BS' + lines.join('\n') + 'BE';
+    document.title = 'BENCH-DONE';
+  }
+  function log(name, ms, extra) {
+    lines.push(name + ' :: ' + (Math.round(ms * 100) / 100) + ' ms' + (extra ? ' (' + extra + ')' : ''));
+    out.textContent = 'BS' + lines.join('\n') + 'BE';
+  }
+  function time(fn, reps) {
+    var n = reps || 1;
+    var t0 = performance.now();
+    for (var i = 0; i < n; i++) fn();
+    return (performance.now() - t0) / n;
+  }
+  /* 取多次里的最小值：这台机器噪声不小，单次采样会被 GC / 调度带偏 */
+  function timeMin(fn, reps) {
+    var n = reps || 1;
+    var best = Infinity;
+    for (var i = 0; i < n; i++) {
+      var t0 = performance.now();
+      fn();
+      var d = performance.now() - t0;
+      if (d < best) best = d;
+    }
+    return best;
+  }
+
+  var MB = 1048576;
+  var q = new URLSearchParams(location.search);
+  var stage = q.get('stage') || 'parse';
+  var mb = Number(q.get('mb') || 2);
+
+  function makeDoc(targetChars) {
+    var inner = JSON.stringify({ traceId: 'c1f2b3a4', hops: ['gw', 'order', 'pay'], ok: true });
+    var rows = [];
+    var size = 0;
+    var i = 0;
+    while (size < targetChars) {
+      rows.push({
+        id: 'ORD-' + i, amount: 100 + i, currency: 'CNY', active: i % 3 === 0,
+        tags: ['payment', 'promo', 'cn', 'winter'],
+        buyer: { uid: 'u' + i, name: 'u' + i, level: i % 5 },
+        payload: JSON.stringify({ orderId: i, items: [{ sku: 'A', qty: 1 }, { sku: 'B', qty: 2 }] }),
+        meta: inner
+      });
+      size += 250;
+      i++;
+    }
+    return JSON.stringify({ schema: 'v2', count: rows.length, rows: rows });
+  }
+
+  function makeText(targetChars) {
+    var parts = [], size = 0, i = 0;
+    while (size < targetChars) {
+      parts.push('2026-12-06T06:41:0' + (i % 10) + 'Z INFO req=' + JSON.stringify({ n: i, path: '/v2/orders', ok: true, cost: 41.2 + i }) + ' done');
+      size += 90; i++;
+    }
+    return parts.join('\n');
+  }
+
+  try {
+    if (stage === 'parse') {
+      [1, 2, 4].forEach(function (n) {
+        var doc = makeDoc(n * MB);
+        var p = null;
+        var ms = time(function () { p = JsonLensModel.parseSource(doc, {}); }, 1);
+        log('parse JSON ' + n + 'MB', ms, 'nodes=' + p.stats.nodes + ' embedded=' + p.stats.embedded);
+        p = null; doc = null;
+      });
+      var txt = makeText(2 * MB);
+      var t2 = null;
+      var tms = time(function () { t2 = JsonLensModel.parseSource(txt, {}); }, 1);
+      log('parse text-log 2MB', tms, 'blocks=' + (t2.meta.blocks || 0));
+    }
+
+    if (stage === 'graph') {
+      var docg = makeDoc(mb * MB);
+      var pg = JsonLensModel.parseSource(docg, {});
+      docg = null;
+      var gg = null;
+      var gm = time(function () { gg = JsonLensModel.toGraph(pg.root, { maxNodes: 900 }); }, 1);
+      log('toGraph', gm, 'nodes=' + gg.nodes.length + ' edges=' + gg.edges.length);
+      var gv = new JsonLensGraph(document.getElementById('graph'), {});
+      gv.setData(gg);
+      var lm = time(function () { gv.applyLayout('force'); }, 2);
+      log('graph force layout kickoff ' + gv.nodes.length, lm, 'iters=' + gv._itTotal);
+      var st = time(function () { gv.settle(); }, 1);
+      log('graph layout settle (all iters)', st, 'iters=' + (gv._settleIters || 0) + '/' + gv._itTotal);
+      var dm = time(function () { gv._draw(); }, 10);
+      log('graph draw frame', dm);
+      var tlm = time(function () { gv.applyLayout('tree'); }, 3);
+      log('graph tree layout', tlm);
+    }
+
+    if (stage === 'tree') {
+      var until = Number(q.get('until') || 99);
+      var doct = makeDoc(mb * MB);
+      var pt = JsonLensModel.parseSource(doct, {});
+      doct = null;
+      var tree = new JsonLensTree(document.getElementById('tree'), {});
+      var sm = time(function () { tree.setRoot(pt.root, {}); }, 1);
+      log('1 tree.setRoot ' + pt.stats.nodes, sm);
+      if (until >= 1) {
+        var fm = time(function () { tree._dirty = true; tree._paint(); }, 3);
+        log('2 tree flatten+paint collapsed rows=' + tree.rows.length, fm);
+        if (tree._ensureOrder) {
+          var eo = timeMin(function () { tree._orderDirty = true; tree._ensureOrder(); }, 3);
+          log('2b tree buildOrder min-of-3', eo, 'order=' + (tree.order ? tree.order.length : 0));
+          var fl = timeMin(function () { tree._flatten(); }, 5);
+          log('2c tree flatten only min-of-5', fl, 'rows=' + tree.rows.length);
+        }
+      }
+      if (until >= 2) {
+        var em = time(function () { tree.expandAll(40000); tree._dirty = true; tree._paint(); }, 1);
+        log('3 tree expandAll rows=' + tree.rows.length, em);
+        // 清展开标记但不重绘，这样计时里只有「展开 + 重排 + 重绘」
+        var emb = timeMin(function () {
+          if (tree._expClear) { tree._expClear(); tree._expAdd(tree.root.id); }
+          else { tree.collapseAll(); }
+          tree.expandAll(40000);
+          tree._dirty = true;
+          tree._paint();
+        }, 5);
+        log('3b tree expandAll min-of-5', emb, 'rows=' + tree.rows.length);
+        // 只算「展开全部」本身（expandAll 内部已经重绘过一次）
+        var emb2 = timeMin(function () {
+          if (tree._expClear) { tree._expClear(); tree._expAdd(tree.root.id); }
+          else { tree.collapseAll(); }
+          tree.expandAll(40000);
+        }, 5);
+        log('3c tree expandAll(自带重绘) min-of-5', emb2, 'rows=' + tree.rows.length);
+      }
+      if (until >= 3) {
+        var sel = time(function () { tree.selectIndex(Math.min(500, tree.rows.length - 1)); }, 20);
+        log('4 tree select keyboard nav', sel);
+      }
+      if (until >= 4) {
+        var pf = time(function () { tree.scroll.scrollTop = (tree.scroll.scrollTop + 240) % 4000; tree._paint(); }, 20);
+        log('5 tree paint frame', pf);
+      }
+      if (until >= 5) {
+        // 冷搜索：先把节点上的小写副本缓存清掉，模拟「第一次搜」
+        function coldClear() {
+          tree.walk(function (n) { n._s = undefined; return true; });
+        }
+        coldClear();
+        var qm = time(function () { tree.setQuery('ORD-1999'); }, 1);
+        log('6 tree search 首次(冷缓存)', qm, 'hits=' + tree.matchList.length);
+        var qmb = timeMin(function () {
+          coldClear();
+          tree.setQuery('ORD-1999');
+        }, 5);
+        log('6b tree search 冷缓存 min-of-5', qmb, 'hits=' + tree.matchList.length);
+        var wm = time(function () { tree.walk(function (n) { return n.id > 0; }); }, 3);
+        log('7a tree walk 全树(空转)', wm);
+        var hm = time(function () {
+          var c = 0;
+          tree.walk(function (n) { var h = n._s; if (h && h.indexOf('ord-199') >= 0) c++; return true; });
+        }, 3);
+        log('7b walk + 缓存 indexOf', hm);
+        var fm2 = time(function () { tree.query = 'ORD-1998'; tree.findMatches(); }, 3);
+        log('7c findMatches only', fm2, 'hits=' + tree.matchList.length);
+        var pm2 = time(function () { tree._dirty = true; tree._paint(); }, 3);
+        log('7d paint after search', pm2, 'rows=' + tree.rows.length);
+        var qm2 = time(function () { tree.setQuery('ORD-1998'); }, 3);
+        log('7 tree search 再次(热缓存)', qm2, 'hits=' + tree.matchList.length);
+        var qm3 = timeMin(function () { tree.setQuery('ORD-1998'); }, 5);
+        log('7b tree search 热缓存 min-of-5', qm3, 'hits=' + tree.matchList.length);
+      }
+      if (until >= 6 && JsonLensModel.buildIndex) {
+        // 搜索索引：整棵树拼成大字符串，之后一次 native indexOf 扫完
+        var ib = time(function () { window.__idx = JsonLensModel.buildIndex(pt.root, {}); }, 1);
+        log('8 index build', ib, 'nodes=' + (window.__idx ? window.__idx.nodeCount : 0));
+        if (tree.setSearchIndex) tree.setSearchIndex(window.__idx);
+        var isch = timeMin(function () { tree.setQuery('ORD-1999'); }, 5);
+        log('9 tree search 用索引 min-of-5', isch, 'hits=' + tree.matchList.length);
+        var isch2 = timeMin(function () { tree.setQuery('ORD-1998'); }, 5);
+        log('9b tree search 用索引(别的词) min-of-5', isch2, 'hits=' + tree.matchList.length);
+        var nohit = timeMin(function () { tree.setQuery('zzz-not-found-zzz'); }, 5);
+        log('9c tree search 用索引(无命中) min-of-5', nohit, 'hits=' + tree.matchList.length);
+      }
+    }
+    if (stage === 'open') {
+      // 端到端打开：外壳首帧 / 首行可见 / 最长卡顿
+      // 注意：测试数据要在观测器之外生成，否则「造数据」本身会被算成长任务
+      var doc2 = makeDoc(mb * MB);
+      window.__marks = ['doc-made@' + Math.round(performance.now())];
+      window.__mark = function (n) { window.__marks.push(n + '@' + Math.round(performance.now())); };
+      var tasks = [];
+      try {
+        var po = new PerformanceObserver(function (list) {
+          var e = list.getEntries();
+          for (var i = 0; i < e.length; i++) { tasks.push({ d: e[i].duration, t: e[i].startTime }); (window.__taskDetail = window.__taskDetail || []).push(Math.round(e[i].startTime) + '+' + Math.round(e[i].duration)); }
+        });
+        po.observe({ entryTypes: ['longtask'] });
+      } catch (_) {
+        /* 不支持 longtask 就算了 */
+      }
+
+      var shellAt = 0;
+      var firstRowAt = 0;
+      var doneAt = 0;
+      var t0 = 0;
+
+      function startOpen() {
+      t0 = performance.now();
+      window.__mark('applyDocument-start');
+      window.__jsonlens.applyDocument({ text: doc2, fileName: 'big.json', config: {} });
+      window.__mark('applyDocument-end');
+      // 逐帧记录间隔：最长单帧卡顿 = 相邻两帧之间被主线程占住的最久时间
+      window.__gaps = [];
+      window.__gapAt = [];
+      (function gapTick(last) {
+        requestAnimationFrame(function (t) {
+          if (last !== undefined) { window.__gaps.push(t - last); window.__gapAt.push(Math.round(last - t0)); }
+          gapTick(t);
+        });
+      })(undefined);
+
+      // 等第一帧：外壳（工具栏）此时应该已经画出来
+      requestAnimationFrame(function () {
+        shellAt = performance.now() - t0;
+        (function waitRows(n) {
+          var hasRow = document.querySelector('#jlTreeHost .row');
+          if (hasRow) {
+            firstRowAt = performance.now() - t0;
+            // 等整条流水线跑完（建树 + 图 + 索引），再统计长任务
+            (function waitDone(k) {
+              var dbg = window.__jsonlens.dbg ? window.__jsonlens.dbg() : null;
+              var tm = window.__jsonlens.timing;
+              var finished = (tm && tm.total > 0) || (dbg && dbg.mark && dbg.mark.buildEnd);
+              if (!finished && k < 1200) {
+                // 用定时器而不是 rAF 轮询：无头虚拟时间下没有动画时浏览器不再产帧
+                setTimeout(function () { waitDone(k + 1); }, 16);
+                return;
+              }
+              doneAt = performance.now() - t0;
+              // 先把树滚到底，再量最后一行：这是「最后一行被页脚盖住」的回归检查
+              setTimeout(function () {
+                var sc = document.querySelector('.tv-scroll');
+                if (sc) sc.scrollTop = sc.scrollHeight;
+                // 无头环境里滚动后的 rAF 不一定触发，显式重绘一次，检查才可复现
+                try {
+                  var tr0 = window.__jsonlens.tree();
+                  if (tr0 && tr0._paint) tr0._paint();
+                } catch (_e) {}
+                setTimeout(measure, 150);
+              }, 0);
+            })(0);
+            function measure() {
+              var max = 0;
+              var total = 0;
+              var over50 = 0;
+              var count = 0;
+              // 只统计「应用开始之后」的长任务：页面加载本身的长任务与插件无关
+              for (var i = 0; i < tasks.length; i++) {
+                if (tasks[i].t < t0) continue;
+                count++;
+                max = Math.max(max, tasks[i].d);
+                total += tasks[i].d;
+                if (tasks[i].d > 50) over50++;
+              }
+              log('open ' + mb + 'MB: 外壳可见', shellAt, 'bytes=' + doc2.length);
+              log('open ' + mb + 'MB: 首行可见', firstRowAt, 'rows=' + window.__jsonlens.tree().rows.length);
+              log('open ' + mb + 'MB: 全流程完成', doneAt, 'rows=' + window.__jsonlens.tree().rows.length);
+              log('open ' + mb + 'MB: 最长单帧卡顿', max, '长任务数=' + count + ' 合计=' + total.toFixed(0) + 'ms >50ms的=' + over50);
+              // 帧间隔也只算「应用开始之后」的：页面加载/造数据阶段的空窗与插件无关
+              var appGaps = [];
+              for (var gi0 = 0; gi0 < (window.__gaps || []).length; gi0++) {
+                if (window.__gapAt[gi0] < 0) continue;
+                appGaps.push(window.__gaps[gi0]);
+              }
+              var gaps = appGaps.slice().sort(function (a, b) { return b - a; });
+              log('open ' + mb + 'MB: 最大帧间隔', gaps[0] || 0, '次大=' + Math.round(gaps[1] || 0) + ' 帧数=' + gaps.length + ' >50ms的帧=' + gaps.filter(function (g) { return g > 50; }).length);
+              // 最长的几帧分别发生在什么时刻（用来判断是主线程被占住还是无头环境的节流）
+              var gi = window.__gaps.map(function (g, i2) { return { g: g, at: window.__gapAt[i2] }; }).filter(function (x) { return x.at >= 0; });
+              gi.sort(function (a, b) { return b.g - a.g; });
+              log('open ' + mb + 'MB: 最长几帧', 0, JSON.stringify(gi.slice(0, 5).map(function (x) { return Math.round(x.g) + 'ms@' + x.at; })));
+              log('open ' + mb + 'MB: 长任务明细', max, JSON.stringify(window.__taskDetail || []));
+              var tm = window.__jsonlens.timing || {};
+              log('open ' + mb + 'MB: 阶段', 0, JSON.stringify(window.__jsonlens.dbg ? window.__jsonlens.dbg() : {}));
+              log('open ' + mb + 'MB: 标记', 0, JSON.stringify(window.__marks || []));
+              try {
+                var footEl = document.querySelector('.jl-foot');
+                var scrollEl = document.querySelector('.tv-scroll');
+                var hostEl = document.querySelector('.jl-tree-host');
+                if (footEl && scrollEl) {
+                  var fr = footEl.getBoundingClientRect();
+                  var sr = scrollEl.getBoundingClientRect();
+                  var hr = hostEl.getBoundingClientRect();
+                  log('open ' + mb + 'MB: 页脚遮挡检查', 0, 'treeHost.bottom=' + Math.round(hr.bottom) + ' scroll.bottom=' + Math.round(sr.bottom) + ' foot.top=' + Math.round(fr.top) + ' 被遮挡=' + (sr.bottom > fr.top + 0.5) + ' 溢出=' + (hr.bottom > fr.top + 0.5));
+                }
+                // 最后一行有没有被页脚盖住（滚到底之后量）
+                var rowsEl = document.querySelectorAll('#jlTreeHost .tv-layer .row');
+                var lastRow = rowsEl[rowsEl.length - 1];
+                if (lastRow && footEl && scrollEl) {
+                  var lr = lastRow.getBoundingClientRect();
+                  var fr2 = footEl.getBoundingClientRect();
+                  var sr2 = scrollEl.getBoundingClientRect();
+                  log('open ' + mb + 'MB: 底部最后一行', 0, 'lastRow.bottom=' + Math.round(lr.bottom) + ' scroll.bottom=' + Math.round(sr2.bottom) + ' foot.top=' + Math.round(fr2.top) + ' 被页脚盖住=' + (lr.bottom > fr2.top + 0.5) + ' 超出滚动区=' + (lr.bottom > sr2.bottom + 0.5));
+                }
+                // 再来一次「紧凑行高（22px）」：CSS 里把行高写死的话，
+                // 虚拟滚动按 22px 算、浏览器按 24px 画，底部就会错位被页脚吃掉
+                try {
+                  var trc = window.__jsonlens.tree();
+                  if (trc && trc.setRowHeight) {
+                    trc.setRowHeight(22);
+                    var scc = document.querySelector('.tv-scroll');
+                    if (scc) scc.scrollTop = scc.scrollHeight;
+                    trc._paint();
+                    var rowsC = document.querySelectorAll('#jlTreeHost .tv-layer .row');
+                    var lastC = rowsC[rowsC.length - 1];
+                    if (lastC && footEl) {
+                      var lc = lastC.getBoundingClientRect();
+                      var fc = footEl.getBoundingClientRect();
+                      log('open ' + mb + 'MB: 底部最后一行(紧凑22px)', 0, 'lastRow.bottom=' + Math.round(lc.bottom) + ' foot.top=' + Math.round(fc.top) + ' 超出滚动区=' + (lc.bottom > fc.top + 0.5) + ' 差=' + Math.round(lc.bottom - fc.top) + 'px');
+                    }
+                  }
+                } catch (_e2) {}
+                // 关键不变量：CSS 里这一行的真实高度必须等于树算行号用的 rowH，
+                // 否则虚拟滚动算出来的位置和浏览器画出来的高度对不上，底部就会错位
+                try {
+                  var trh = window.__jsonlens.tree();
+                  var anyRow = document.querySelector('#jlTreeHost .tv-layer .row');
+                  if (trh && anyRow) {
+                    var cssH = Math.round(parseFloat(getComputedStyle(anyRow).height));
+                    log('open ' + mb + 'MB: 行高一致性', 0, 'CSS行高=' + cssH + 'px JS rowH=' + trh.rowH + 'px 一致=' + (cssH === trh.rowH));
+                  }
+                } catch (_e3) {}
+                var tr = window.__jsonlens.tree();
+                log('open ' + mb + 'MB: 树状态', 0, 'rows=' + tr.rows.length + ' rootKids=' + (tr.root && tr.root.children ? tr.root.children.length : -1) + ' flags=' + Array.prototype.slice.call(tr.expFlags.slice(0, 12)).join(',') + ' expanded=' + JSON.stringify(tr.collectExpanded(10)));
+              } catch (e) { log('open ' + mb + 'MB: 树状态', 0, 'ERR ' + e.message); }
+              log('open ' + mb + 'MB: 分项', tm.tree || 0,
+                'parse=' + (tm.parse || 0).toFixed(1) + ' graph=' + (tm.graph || 0).toFixed(1) +
+                ' total=' + (tm.total || 0).toFixed(1) + ' 帧=' + (window.__jsonlens.tree().rows.length) +
+                ' 节点=' + (window.__jsonlens.graph().nodes.length));
+              flush();
+              document.title = 'BENCH-DONE';
+            }
+            return;
+          }
+          if (n > 240) {
+            log('open 超时：未见树行', performance.now() - t0);
+            flush();
+            document.title = 'BENCH-DONE';
+            return;
+          }
+          requestAnimationFrame(function () {
+            waitRows(n + 1);
+          });
+        })(0);
+      });
+      }
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startOpen);
+      else startOpen();
+      return;
+    }
+  } catch (err) {
+    log('ERROR ' + err.message, 0);
+  }
+
+  flush();
+})();
+</script>
+</body>
+</html>

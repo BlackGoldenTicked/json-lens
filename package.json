@@ -1,0 +1,171 @@
+{
+  "name": "json-lens",
+  "displayName": "JSON Lens",
+  "description": "JSON 树 + 关系图可视化，支持字符串内嵌 JSON 的递归解析（JSON-in-string）。兼容 VS Code / Trae / Qoder 等 VS Code 变种。",
+  "version": "0.4.0",
+  "publisher": "jsonlens",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.74.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "keywords": [
+    "json",
+    "json viewer",
+    "json visualizer",
+    "graph",
+    "tree",
+    "json-in-string",
+    "trae",
+    "qoder"
+  ],
+  "icon": "media/icon.png",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:json",
+    "onLanguage:jsonc",
+    "onLanguage:jsonl",
+    "onCustomEditor:jsonlens.editor",
+    "onCommand:jsonlens.openPreview",
+    "onCommand:jsonlens.openAsText",
+    "onCommand:jsonlens.setDefaultEditor"
+  ],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "jsonlens.editor",
+        "displayName": "JSON Lens",
+        "selector": [
+          {
+            "filenamePattern": "*.json"
+          },
+          {
+            "filenamePattern": "*.jsonc"
+          },
+          {
+            "filenamePattern": "*.json5"
+          },
+          {
+            "filenamePattern": "*.jsonl"
+          },
+          {
+            "filenamePattern": "*.ndjson"
+          },
+          {
+            "filenamePattern": "*.har"
+          },
+          {
+            "filenamePattern": "*.geojson"
+          },
+          {
+            "filenamePattern": "*.webmanifest"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "commands": [
+      {
+        "command": "jsonlens.openPreview",
+        "title": "JSON Lens: 打开可视化预览",
+        "category": "JSON Lens",
+        "icon": "$(json)"
+      },
+      {
+        "command": "jsonlens.openAsText",
+        "title": "JSON Lens: 以文本方式打开",
+        "category": "JSON Lens"
+      },
+      {
+        "command": "jsonlens.setDefaultEditor",
+        "title": "JSON Lens: 切换为 .json 默认编辑器",
+        "category": "JSON Lens"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "jsonlens.openPreview",
+          "when": "resourceLangId == json || resourceLangId == jsonc || resourceExtname == .jsonl || resourceExtname == .json5 || resourceExtname == .har || resourceExtname == .ndjson || resourceExtname == .geojson",
+          "group": "navigation@9"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "jsonlens.openPreview",
+          "when": "resourceExtname == .json || resourceExtname == .jsonc || resourceExtname == .jsonl || resourceExtname == .har || resourceExtname == .ndjson || resourceExtname == .geojson || resourceExtname == .txt || resourceExtname == .log || resourceExtname == .md",
+          "group": "navigation@9"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "jsonlens.openPreview",
+        "key": "ctrl+alt+j",
+        "mac": "cmd+alt+j",
+        "when": "editorTextFocus"
+      }
+    ],
+    "configuration": {
+      "title": "JSON Lens",
+      "properties": {
+        "jsonLens.parseEmbeddedStrings": {
+          "type": "boolean",
+          "default": true,
+          "description": "递归解析字符串里的 JSON（JSON-in-string / 双重编码）。"
+        },
+        "jsonLens.maxEmbeddedDepth": {
+          "type": "number",
+          "default": 6,
+          "minimum": 1,
+          "maximum": 20,
+          "description": "字符串内嵌 JSON 的最大递归层数。"
+        },
+        "jsonLens.maxNodes": {
+          "type": "number",
+          "default": 400000,
+          "description": "单次建树的节点预算。超出部分不截断，改为按需展开：手动展开那个容器时再接着建，内容不会丢。"
+        },
+        "jsonLens.graphMaxNodes": {
+          "type": "number",
+          "default": 600,
+          "minimum": 50,
+          "maximum": 3000,
+          "description": "关系图最多渲染的节点数。"
+        },
+        "jsonLens.defaultGraphLayout": {
+          "type": "string",
+          "enum": [
+            "force",
+            "tree",
+            "radial"
+          ],
+          "default": "force",
+          "description": "关系图默认布局。"
+        },
+        "jsonLens.density": {
+          "type": "string",
+          "enum": [
+            "compact",
+            "normal",
+            "comfy"
+          ],
+          "enumDescriptions": [
+            "紧凑：22px 行高，一屏看更多",
+            "标准：24px",
+            "宽松：28px，长文本更好读"
+          ],
+          "default": "normal",
+          "description": "结构树行高。也可以在界面里用 ⋯ 菜单临时切换（会记住你的选择）。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node test/model.test.js",
+    "package": "vsce package --allow-missing-repository"
+  }
+}

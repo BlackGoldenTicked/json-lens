@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>JSON Lens webview self test</title>
+<link rel="stylesheet" href="../media/style.css" />
+<style>
+  #out { position: fixed; left: 0; right: 0; bottom: 0; max-height: 50vh; overflow: auto; margin: 0;
+    background: #0b0c0e; color: #9fe6a0; font: 11px/1.5 ui-monospace, monospace; padding: 8px;
+    white-space: pre-wrap; z-index: 999; border-top: 1px solid #333; }
+  .bad { color: #ff8a8a; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<pre id="out"></pre>
+
+<script>
+  window.__ERRORS__ = [];
+  window.addEventListener('error', function (e) {
+    window.__ERRORS__.push(String(e.message));
+  });
+
+  var doubleEncoded = JSON.stringify(JSON.stringify({ a: 1, nested: { ok: true } }));
+  window.__JSON_LENS_DEMO__ = {
+    fileName: 'test-doc.json',
+    text: JSON.stringify(
+      {
+        name: 't',
+        payload: JSON.stringify({ x: [1, 2], y: 'z' }),
+        deep: doubleEncoded,
+        list: [1, 2, 3].map(function (i) { return { i: i, tag: 'n' + i }; }),
+        log: 'pre {"k":1,"j":[true,false]} post',
+        nil: null,
+        s: 'plain',
+        emptyArr: [],
+        unicode: '中文 🎯'
+      },
+      null,
+      2
+    ),
+    config: { parseEmbeddedStrings: true, maxEmbeddedDepth: 6, graphMaxNodes: 600 }
+  };
+</script>
+<script src="../media/model.js"></script>
+<script src="../media/graph.js"></script>
+<script src="../media/tree.js"></script>
+<script src="../media/main.js"></script>
+
+<script>
+  var out = document.getElementById('out');
+  var fails = 0;
+  function log(name, ok, extra) {
+    if (!ok) fails++;
+    out.innerHTML += (ok ? 'PASS ' : 'FAIL ') + name + (extra ? '  [' + extra + ']' : '') + '\n';
+  }
+  function rows() {
+    return window.__jsonlens.tree().rows.length;
+  }
+  function text(sel) {
+    var n = document.querySelector(sel);
+    return n ? n.textContent : '';
+  }
+
+  setTimeout(function () {
+    var tree = window.__jsonlens.tree();
+    var graph = window.__jsonlens.graph();
+    var parsed = window.__jsonlens.__parsed || null;
+    void parsed;
+
+    log('渲染出树行', rows() > 8, 'rows=' + rows());
+    log('页脚默认路径', text('#jlCrumbs').indexOf('$') === 0);
+
+    var stats = text('#jlStats');
+    log('统计里有内嵌 JSON 计数', /内嵌 JSON/.test(stats), stats);
+    log('格式徽标为 JSON', text('#jlFmt') === 'JSON');
+
+    // 内嵌识别
+    var p = tree.index.get('$.payload');
+    log('payload 被识别为 embedded', !!p && p.type === 'embedded');
+    log('双重编码解码层数 = 2', !!tree.index.get('$.deep') && tree.index.get('$.deep').decodeDepth === 2);
+    log('双重编码子路径含 #2', !!tree.index.get('$.deep#2.a'));
+    log('内联 JSON 被识别', !!tree.index.get('$.log') && tree.index.get('$.log').chain[0].kind === 'inline');
+
+    // 搜索
+    var total = tree.setQuery('payload');
+    log('搜索命中', total >= 1, 'hits=' + total);
+    var m = tree.nextMatch(1);
+    log('搜索结果计数', !!m && m.index >= 1, m ? m.index + '/' + m.total : 'null');
+    log('搜索高亮存在', document.querySelectorAll('mark').length > 0);
+    tree.setQuery('');
+
+    // 选择同步
+    tree.selectByPath('$.deep#2.nested.ok');
+    log('selectByPath 生效', text('#jlCrumbs').indexOf('$.deep#2.nested.ok') >= 0, text('#jlCrumbs'));
+    log('页脚显示类型', /boolean/.test(text('#jlFootMeta')), text('#jlFootMeta'));
+
+    // 展开 / 折叠
+    var before = rows();
+    tree.expandAll();
+    var after = rows();
+    log('展开后行数增加', after >= before, before + ' -> ' + after);
+    tree.collapseAll();
+    log('折叠后行数收敛', rows() <= tree.root.childCount + 1, 'rows=' + rows());
+
+    // raw 切换
+    tree.expandAll();
+    tree.toggleRaw(tree.index.get('$.payload'));
+    log('raw 原文可见', !!document.querySelector('.rawline'));
+
+    // 图形
+    window.__jsonlens.setView('graph');
+    log('图形有节点', graph.nodes.length > 5, 'nodes=' + graph.nodes.length);
+    var png = graph.exportPng();
+    log('导出 PNG', png.indexOf('data:image/png;base64,') === 0);
+    graph.applyLayout('tree');
+    graph.applyLayout('radial');
+    log('布局切换无异常', true);
+
+    // ---- 体验层：命令面板 / 撤销 / 密度 / 错态 / 检索出路 ----
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true }));
+    log('⌘K 打开命令面板', !document.getElementById('jlPalette').hidden);
+
+    var palInput = document.getElementById('jlPalInput');
+    palInput.value = '图形';
+    palInput.dispatchEvent(new Event('input'));
+    var palItems = document.querySelectorAll('#jlPalList .jl-pal-item');
+    log(
+      '面板模糊匹配',
+      palItems.length > 0 && /图形/.test(palItems[0].textContent),
+      palItems.length ? palItems[0].textContent : '0 项'
+    );
+    palInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    log('Esc 关闭命令面板', document.getElementById('jlPalette').hidden);
+
+    tree.expandAll();
+    var beforeUndo = rows();
+    document.getElementById('jlCollapse').click();
+    var collapsed = rows();
+    var undid = window.__jsonlens.undo();
+    log('折叠可撤销（⌘Z 语义）', undid && rows() === beforeUndo, beforeUndo + ' -> ' + collapsed + ' -> ' + rows());
+
+    var snapPaths = tree.collectExpanded(100);
+    log('展开状态可序列化为 path', snapPaths.length > 0 && snapPaths[0].charAt(0) === '$', 'n=' + snapPaths.length);
+
+    var prevRows = rows();
+    tree.setRowHeight(22);
+    log('行高切换按比例保持位置', Math.round(parseFloat(tree.spacer.style.height)) === prevRows * 22, tree.spacer.style.height);
+    tree.setRowHeight(24);
+
+    var firstRow = document.querySelector('.row');
+    log('缩进 8 + 16/层（chev 12 + gap 4 对齐）', /padding-left:\s*8px/.test(firstRow.getAttribute('style') || ''), firstRow.getAttribute('style'));
+
+    var none = window.__jsonlens.search('zzz-no-such-thing');
+    log('搜索无结果给出路', none === 0 && !!document.querySelector('.jl-noresult'));
+    window.__jsonlens.search('');
+    log('清除搜索后无残留', !document.querySelector('.jl-noresult'));
+
+    // 错态：解析抛异常时保留上一次成功结果，只挂横幅
+    var keepRows = rows();
+    var origParse = window.JsonLensModel.parseSource;
+    window.JsonLensModel.parseSource = function () {
+      throw new Error('boom');
+    };
+    window.__jsonlens.applyDocument({ text: '{"a":1}', fileName: 'x.json', config: {} });
+    window.JsonLensModel.parseSource = origParse;
+    log(
+      '解析失败保留现场 + 横幅',
+      !document.getElementById('jlBanner').hidden && rows() === keepRows,
+      'rows=' + rows()
+    );
+    document.getElementById('jlBannerClose').click();
+    log('横幅可关闭', document.getElementById('jlBanner').hidden);
+
+    // 纯文本
+    window.__jsonlens.applyDocument({ text: 'hello world\nno json here', fileName: 'plain.txt', config: {} });
+    log('纯文本显示空状态', !!document.querySelector('.jl-empty'));
+    log('空状态提示文案', /未检测到/.test(text('.jl-empty-t')), text('.jl-empty-t'));
+
+    // 文本块
+    window.__jsonlens.applyDocument({
+      text: 'line1 boot\nbody={"a":1,"b":[2]}\nline3',
+      fileName: 'app.log',
+      config: {}
+    });
+    log('文本块模式渲染', !!document.querySelector('.row.is-emb'), 'rows=' + rows());
+
+    // 空文件
+    window.__jsonlens.applyDocument({ text: '   ', fileName: 'empty.json', config: {} });
+    log('空文件提示', /空的/.test(text('.jl-empty-t')), text('.jl-empty-t'));
+
+    log('无未捕获异常', window.__ERRORS__.length === 0, window.__ERRORS__.join(' | '));
+
+    out.innerHTML += '\nDONE fails=' + fails + '\n';
+    document.title = 'DONE-' + fails;
+  }, 400);
+</script>
+</body>
+</html>

@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>JSON Lens open-pipeline bench</title>
+<link rel="stylesheet" href="../media/style.css" />
+<style>
+  #out { position: fixed; left: 0; right: 0; bottom: 0; max-height: 60vh; overflow: auto; margin: 0;
+    background: #0b0c0e; color: #9fe6a0; font: 11px/1.5 ui-monospace, monospace; padding: 8px;
+    white-space: pre-wrap; z-index: 999; border-top: 1px solid #333; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<pre id="out"></pre>
+
+<script src="../media/model.js"></script>
+<script src="../media/graph.js"></script>
+<script src="../media/tree.js"></script>
+<script src="../media/main.js"></script>
+
+<script>
+(function () {
+  var out = document.getElementById('out');
+  var MB = Number((location.search.match(/mb=([\d.]+)/) || [])[1] || 1.4);
+  var UPDATE = /update=1/.test(location.search);
+  var JSONL = /fmt=jsonl/.test(location.search);
+
+  function buildJsonl(n) {
+    var lines = [];
+    for (var i = 0; i < n; i++) {
+      lines.push(JSON.stringify({ id: i, name: 'item-' + i, ok: i % 3 === 0, score: i * 0.5,
+        payload: JSON.stringify({ id: i, tags: ['a', 'b'] }), note: 'line ' + i + ' lorem ipsum dolor sit amet' }));
+    }
+    return lines.join('\n');
+  }
+
+  function build(n) {
+    var arr = [];
+    for (var i = 0; i < n; i++) {
+      arr.push({
+        id: i,
+        name: 'item-' + i,
+        ok: i % 3 === 0,
+        score: i * 0.5,
+        payload: JSON.stringify({ id: i, tags: ['a', 'b'], meta: { at: '2026-01-01T00:00:00Z' } }),
+        note: 'line ' + i + ' lorem ipsum dolor sit amet'
+      });
+    }
+    return JSON.stringify({ items: arr, tail: { done: true } }, null, 2);
+  }
+
+  // 大致把体积凑到 MB 目标
+  var perRow = 260;
+  var rows = Math.max(100, Math.round((MB * 1024 * 1024) / perRow));
+  var text = JSONL ? buildJsonl(rows) : build(rows);
+
+  var t0 = 0;
+  var firstRowAt = 0;
+  var skelAt = 0;
+  var gaps = [];
+  var lastRaf = 0;
+  var done = false;
+  window.__BENCH = new Promise(function (res) {
+    window.__BENCH_DONE = res;
+  });
+
+  window.addEventListener('error', function (e) {
+    window.__LASTERR__ = e.message + '\n' + (e.error && e.error.stack ? e.error.stack : '');
+    out.textContent = 'ERR ' + window.__LASTERR__;
+  });
+
+  function tick(t) {
+    try { tick2(t); } catch (err) { out.textContent = 'ERR2 ' + err.message + '\n' + err.stack; }
+  }
+
+  function tick2(t) {
+    if (!t0) {
+      t0 = t;
+      lastRaf = t;
+    } else {
+      gaps.push(t - lastRaf);
+      lastRaf = t;
+    }
+    if (!skelAt && document.querySelector('.jl-skel')) skelAt = performance.now();
+    if (!firstRowAt && document.querySelector('.row')) firstRowAt = performance.now();
+    var tree = window.__jsonlens.tree();
+    if (!done && tree && tree.root && tree.rows.length > 1 && !document.querySelector('.jl-skel')) {
+      var timing = window.__jsonlens.timing;
+      if (timing && timing.graph !== undefined) {
+        done = true;
+        finish();
+        return;
+      }
+    }
+    if (!done) requestAnimationFrame(tick);
+  }
+
+  function updatePass() {
+    // stale-while-revalidate：改一个字再应用，旧内容必须一直留在屏幕上
+    var t1 = performance.now();
+    var gaps2 = [];
+    var last = t1;
+    var skelSeen = false;
+    var text2 = text.replace('"done":true', '"done":false');
+    try {
+      window.__jsonlens.applyDocument({ text: text2, fileName: 'big.json', config: {} });
+    } catch (e) {
+      out.textContent = 'UPD ' + e.message;
+      return;
+    }
+    function watch(t) {
+      gaps2.push(t - last);
+      last = t;
+      if (document.querySelector('.jl-skel')) skelSeen = true;
+      var tree = window.__jsonlens.tree();
+      if (tree.rows.length && window.__jsonlens.timing && window.__jsonlens.timing.parse > 0 && performance.now() - t1 > 40) {
+        gaps2.sort(function (a, b) { return b - a; });
+        window.__BENCH_RESULT = {
+          mode: 'update',
+          switchMs: +(performance.now() - t1).toFixed(1),
+          skeletonShown: skelSeen,
+          rowsKept: tree.rows.length,
+          maxGap: +(gaps2[0] || 0).toFixed(1),
+          over50: gaps2.filter(function (g) { return g > 50; }).length
+        };
+        window.__BENCH_DONE(window.__BENCH_RESULT);
+        return;
+      }
+      requestAnimationFrame(watch);
+    }
+    requestAnimationFrame(watch);
+  }
+
+  function finish() {
+    var total = performance.now() - t0;
+    gaps.sort(function (a, b) { return b - a; });
+    var tree = window.__jsonlens.tree();
+    var timing = window.__jsonlens.timing || {};
+    var lines = [];
+    lines.push('BS');
+    lines.push('  size            ' + (text.length / 1048576).toFixed(2) + ' MB / ' + text.length + ' chars');
+    lines.push('  rows(expanded)  ' + tree.rows.length);
+    lines.push('  骨架屏出现      ' + (skelAt ? (skelAt - t0).toFixed(1) + ' ms' : '未出现（同步直出）'));
+    lines.push('  首行出现        ' + (firstRowAt ? (firstRowAt - t0).toFixed(1) + ' ms' : 'n/a'));
+    lines.push('  全部就绪        ' + total.toFixed(1) + ' ms');
+    lines.push('  parse / tree / graph  ' +
+      Number(timing.parse || 0).toFixed(1) + ' / ' +
+      Number(timing.tree || 0).toFixed(1) + ' / ' +
+      Number(timing.graph || 0).toFixed(1) + ' ms');
+    lines.push('  最大帧间隔      ' + (gaps[0] || 0).toFixed(1) + ' ms');
+    lines.push('  次大帧间隔      ' + (gaps[1] || 0).toFixed(1) + ' ms');
+    lines.push('  超过 50ms 的帧  ' + gaps.filter(function (g) { return g > 50; }).length);
+    lines.push('BE');
+    out.textContent = lines.join('\n');
+    document.title = 'DONE';
+    if (UPDATE) {
+      setTimeout(updatePass, 120);
+      return;
+    }
+    window.__BENCH_DONE({
+      size: (text.length / 1048576).toFixed(2) + ' MB',
+      chars: text.length,
+      rows: tree.rows.length,
+      skel: skelAt ? +(skelAt - t0).toFixed(1) : null,
+      firstRow: firstRowAt ? +(firstRowAt - t0).toFixed(1) : null,
+      total: +total.toFixed(1),
+      parse: +(timing.parse || 0).toFixed(1),
+      tree: +(timing.tree || 0).toFixed(1),
+      graph: +(timing.graph || 0).toFixed(1),
+      maxGap: +(gaps[0] || 0).toFixed(1),
+      secondGap: +(gaps[1] || 0).toFixed(1),
+      over50: gaps.filter(function (g) { return g > 50; }).length
+    });
+  }
+
+  requestAnimationFrame(tick);
+
+  function start() {
+    try {
+      window.__jsonlens.applyDocument({ text: text, fileName: 'big-' + rows + '.json', config: {} });
+    } catch (e) {
+      out.textContent = 'APPLY ' + e.message;
+    }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
+  else setTimeout(start, 0);
+})();
+</script>
+</body>
+</html>
